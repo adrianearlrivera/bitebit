@@ -2,7 +2,7 @@ import type { FoodSpot } from '../shared/types';
 import { normalizeElements, type OverpassElement } from './normalize';
 
 const USER_AGENT = 'BiteBit-FoodFinder/1.0 (+https://bitebit.workers.dev)';
-const MIRROR_TIMEOUT_MS = 8_000;
+const MIRROR_TIMEOUT_MS = 10_000;
 
 interface OverpassMirror {
   name: string;
@@ -39,12 +39,35 @@ function createTimeoutController(timeoutMs: number): {
   };
 }
 
+function buildBoundingBox(
+  lat: number,
+  lon: number,
+  radiusMeters: number,
+): { south: string; west: string; north: string; east: string } {
+  const latDelta = radiusMeters / 111_320;
+  const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+  const lonDelta = radiusMeters / (111_320 * cosLat);
+
+  const south = Math.max(-90, lat - latDelta);
+  const north = Math.min(90, lat + latDelta);
+  const west = Math.max(-180, lon - lonDelta);
+  const east = Math.min(180, lon + lonDelta);
+
+  return {
+    south: south.toFixed(5),
+    west: west.toFixed(5),
+    north: north.toFixed(5),
+    east: east.toFixed(5),
+  };
+}
+
 function buildOverpassQuery(lat: number, lon: number, radiusMeters: number): string {
+  const { south, west, north, east } = buildBoundingBox(lat, lon, radiusMeters);
   return [
-    '[out:json][timeout:10];',
+    `[out:json][timeout:12][bbox:${south},${west},${north},${east}];`,
     '(',
-    `  nwr["amenity"~"^(restaurant|cafe|fast_food|bar|pub|ice_cream|food_court|biergarten)$"](around:${radiusMeters},${lat},${lon});`,
-    `  nwr["shop"~"^(bakery|pastry|coffee|tea|deli|confectionery)$"](around:${radiusMeters},${lat},${lon});`,
+    '  nw["amenity"~"^(restaurant|cafe|fast_food|bar|pub|ice_cream|food_court|biergarten)$"];',
+    '  nw["shop"~"^(bakery|pastry|coffee|tea|deli|confectionery)$"];',
     ');',
     'out center tags 140;',
   ].join('\n');
@@ -145,7 +168,10 @@ async function queryMirror(
     }
 
     // Valid empty array (e.g. ocean/remote area) is a valid empty result, not an error
-    const spots = normalizeElements(data.elements, lat, lon);
+    const maxKm = radiusMeters / 1000 + 0.05;
+    const spots = normalizeElements(data.elements, lat, lon).filter(
+      (spot) => spot.distanceKm <= maxKm,
+    );
     return {
       spots,
       source: `overpass:${mirror.name}`,
