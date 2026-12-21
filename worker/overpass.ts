@@ -2,7 +2,8 @@ import type { FoodSpot } from '../shared/types';
 import { normalizeElements, type OverpassElement } from './normalize';
 
 const USER_AGENT = 'BiteBit-FoodFinder/1.0 (+https://bitebit.workers.dev)';
-const MIRROR_TIMEOUT_MS = 10_000;
+const MIRROR_TIMEOUT_MS = 5_500;
+const FALLBACK_POI_TIMEOUT_MS = 5_000;
 
 interface OverpassMirror {
   name: string;
@@ -202,6 +203,197 @@ async function queryMirror(
   }
 }
 
+interface NominatimPoiItem {
+  osm_type?: string;
+  osm_id?: number;
+  lat?: string;
+  lon?: string;
+  name?: string;
+  class?: string;
+  type?: string;
+  address?: {
+    house_number?: string;
+    road?: string;
+    suburb?: string;
+    neighbourhood?: string;
+    city?: string;
+    town?: string;
+    village?: string;
+    postcode?: string;
+  };
+  extratags?: Record<string, string>;
+}
+
+interface PhotonPoiFeature {
+  geometry?: { coordinates?: [number, number] };
+  properties?: {
+    osm_type?: string;
+    osm_id?: number;
+    osm_key?: string;
+    osm_value?: string;
+    name?: string;
+    housenumber?: string;
+    street?: string;
+    city?: string;
+    town?: string;
+    district?: string;
+    postcode?: string;
+  };
+}
+
+function nominatimToOverpassElement(item: NominatimPoiItem): OverpassElement | null {
+  const lat = Number(item.lat);
+  const lon = Number(item.lon);
+  const name = item.name?.trim();
+  if (!name || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+  const tags: Record<string, string> = {
+    ...(item.extratags ?? {}),
+    name,
+  };
+  if (item.class === 'shop' && item.type && !tags.shop) {
+    tags.shop = item.type;
+  } else if (item.type && !tags.amenity) {
+    tags.amenity = item.type;
+  }
+  if (item.address?.house_number && !tags['addr:housenumber']) {
+    tags['addr:housenumber'] = item.address.house_number;
+  }
+  if (item.address?.road && !tags['addr:street']) {
+    tags['addr:street'] = item.address.road;
+  }
+  const city = item.address?.city ?? item.address?.town ?? item.address?.village ?? item.address?.suburb;
+  if (city && !tags['addr:city']) {
+    tags['addr:city'] = city;
+  }
+  if (item.address?.postcode && !tags['addr:postcode']) {
+    tags['addr:postcode'] = item.address.postcode;
+  }
+
+  return {
+    type: item.osm_type === 'way' ? 'way' : 'node',
+    id: item.osm_id ?? Math.abs(Math.round(lat * 1e5) ^ Math.round(lon * 1e5)),
+    lat,
+    lon,
+    tags,
+  };
+}
+
+function photonToOverpassElement(feature: PhotonPoiFeature): OverpassElement | null {
+  const coords = feature.geometry?.coordinates;
+  const props = feature.properties;
+  if (!coords || coords.length < 2 || !props?.name?.trim()) return null;
+  const [lon, lat] = coords;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+  const allowedValues = new Set([
+    'restaurant',
+    'cafe',
+    'fast_food',
+    'bar',
+    'pub',
+    'ice_cream',
+    'food_court',
+    'bakery',
+    'pastry',
+    'coffee',
+    'tea',
+    'deli',
+    'confectionery',
+  ]);
+  if (props.osm_value && !allowedValues.has(props.osm_value)) return null;
+
+  const tags: Record<string, string> = {
+    name: props.name.trim(),
+  };
+  if (props.osm_key === 'shop' && props.osm_value) {
+    tags.shop = props.osm_value;
+  } else {
+    tags.amenity = props.osm_value || 'restaurant';
+  }
+  if (props.housenumber) tags['addr:housenumber'] = props.housenumber;
+  if (props.street) tags['addr:street'] = props.street;
+  const city = props.city ?? props.town ?? props.district;
+  if (city) tags['addr:city'] = city;
+  if (props.postcode) tags['addr:postcode'] = props.postcode;
+
+  return {
+    type: props.osm_type === 'W' ? 'way' : 'node',
+    id: props.osm_id ?? Math.abs(Math.round(lat * 1e5) ^ Math.round(lon * 1e5)),
+    lat,
+    lon,
+    tags,
+  };
+}
+
+async function fetchFallbackDirectoryPois(
+  lat: number,
+  lon: number,
+  radiusMeters: number,
+): Promise<MirrorResult | null> {
+  const { south, west, north, east } = buildBoundingBox(lat, lon, radiusMeters);
+  const viewbox = `${west},${north},${east},${south}`;
+  const photonBbox = `${west},${south},${east},${north}`;
+
+  const requests: Array<Promise<OverpassElement[]>> = [
+    // Nominatim bounded restaurant search (returns extratags: cuisine, website, opening_hours)
+    (async () => {
+      const { controller, cleanup } = createTimeoutController(FALLBACK_POI_TIMEOUT_MS);
+      try {
+        const url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&extratags=1&q=restaurant&bounded=1&viewbox=${viewbox}&limit=30`;
+        const res = await fetch(url, {
+          headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+          signal: controller.signal,
+        });
+        if (!res.ok) return [];
+        const items = (await res.json()) as NominatimPoiItem[];
+        if (!Array.isArray(items)) return [];
+        return items
+          .map(nominatimToOverpassElement)
+          .filter((el): el is OverpassElement => el !== null);
+      } catch {
+        return [];
+      } finally {
+        cleanup();
+      }
+    })(),
+    // Photon bounded searches for cafes, bakeries, pubs/bars, fast food
+    ...['cafe', 'bakery', 'pub', 'pizza'].map(async (term) => {
+      const { controller, cleanup } = createTimeoutController(FALLBACK_POI_TIMEOUT_MS);
+      try {
+        const url = `https://photon.komoot.io/api/?q=${term}&lat=${lat}&lon=${lon}&bbox=${photonBbox}&limit=15`;
+        const res = await fetch(url, {
+          headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+          signal: controller.signal,
+        });
+        if (!res.ok) return [];
+        const data = (await res.json()) as { features?: PhotonPoiFeature[] };
+        if (!Array.isArray(data.features)) return [];
+        return data.features
+          .map(photonToOverpassElement)
+          .filter((el): el is OverpassElement => el !== null);
+      } catch {
+        return [];
+      } finally {
+        cleanup();
+      }
+    }),
+  ];
+
+  const batches = await Promise.all(requests);
+  const elements = batches.flat();
+  if (elements.length === 0) return null;
+
+  const maxKm = radiusMeters / 1000 + 0.1;
+  const spots = normalizeElements(elements, lat, lon).filter((spot) => spot.distanceKm <= maxKm);
+  if (spots.length === 0) return null;
+
+  return {
+    spots,
+    source: 'osm-directory:fallback',
+  };
+}
+
 export async function fetchNearbyPlaces(
   lat: number,
   lon: number,
@@ -258,7 +450,7 @@ export async function fetchNearbyPlaces(
     }
   }
 
-  // Fallback mirror(s) if both primary mirrors failed
+  // Fallback Overpass mirror(s) if both primary mirrors failed
   for (const mirror of fallbackMirrors) {
     const { controller, cleanup } = createTimeoutController(MIRROR_TIMEOUT_MS);
     try {
@@ -277,6 +469,12 @@ export async function fetchNearbyPlaces(
     } finally {
       cleanup();
     }
+  }
+
+  // Resilient OSM directory fallback (Nominatim + Photon bounded POIs) when Overpass is at capacity
+  const directoryFallback = await fetchFallbackDirectoryPois(lat, lon, radiusMeters);
+  if (directoryFallback) {
+    return directoryFallback;
   }
 
   throw new Error(`All Overpass mirrors failed: ${errors.join(' | ')}`);

@@ -191,15 +191,61 @@ describe('Worker API routes', () => {
       expect(data.spots[0].category).toBe('ramen');
     });
 
-    it('returns 502 JSON error when all Overpass mirrors fail', async () => {
-      fetchSpy
-        .mockResolvedValueOnce(new Response('Too Many Requests', { status: 429, statusText: 'Too Many Requests' }))
-        .mockResolvedValueOnce(jsonResponse({ remark: 'runtime error: Query timed out' }))
-        .mockRejectedValueOnce(new Error('Network timeout'));
+    it('falls back to Nominatim/Photon bounded POI directory when all Overpass mirrors are at capacity', async () => {
+      fetchSpy.mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('nominatim.openstreetmap.org')) {
+          return jsonResponse([
+            {
+              osm_type: 'node',
+              osm_id: 9001,
+              name: 'Mourne Seafood Bar',
+              class: 'amenity',
+              type: 'restaurant',
+              lat: '54.5985',
+              lon: '-5.9325',
+              address: { road: 'Bank Street', city: 'Belfast' },
+              extratags: { cuisine: 'seafood' },
+            },
+          ]);
+        }
+        if (url.includes('photon.komoot.io')) {
+          return jsonResponse({
+            features: [
+              {
+                geometry: { coordinates: [-5.931, 54.5975] },
+                properties: {
+                  osm_type: 'N',
+                  osm_id: 9002,
+                  osm_key: 'amenity',
+                  osm_value: 'cafe',
+                  name: 'Established Coffee',
+                  street: 'Hill Street',
+                  city: 'Belfast',
+                },
+              },
+            ],
+          });
+        }
+        return new Response('502 Gateway Timeout', { status: 502, statusText: 'Bad Gateway' });
+      });
+
+      const res = await app.request('/api/places?lat=54.5973&lon=-5.9301');
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as PlacesResponse;
+      expect(data.source).toBe('osm-directory:fallback');
+      expect(data.spots.length).toBeGreaterThanOrEqual(2);
+      expect(data.spots.map((s) => s.name)).toContain('Mourne Seafood Bar');
+      expect(data.spots.map((s) => s.name)).toContain('Established Coffee');
+    });
+
+    it('returns 502 JSON error when all Overpass mirrors and directory fallbacks fail', async () => {
+      fetchSpy.mockImplementation(async () => {
+        return new Response('Too Many Requests', { status: 429, statusText: 'Too Many Requests' });
+      });
 
       const res = await app.request('/api/places?lat=54.5973&lon=-5.9301');
       expect(res.status).toBe(502);
-      expect(fetchSpy).toHaveBeenCalledTimes(3);
 
       const data = (await res.json()) as { error: string };
       expect(data.error).toContain('Unable to fetch nearby food spots');
