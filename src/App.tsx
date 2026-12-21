@@ -145,11 +145,17 @@ export function App() {
     [filteredSpots, spots, selectedSpotId],
   );
 
-  const hasActiveFilters =
+  const unknownHoursCount = useMemo(
+    () => spots.filter((s) => s.openStatus === 'unknown').length,
+    [spots],
+  );
+
+  const hasNonOpenNowFilters =
     selectedCategory !== 'all' ||
     activeQuest !== null ||
-    openNowOnly ||
     keyword.trim().length > 0;
+
+  const hasActiveFilters = hasNonOpenNowFilters || openNowOnly;
 
   const handleResetFilters = () => {
     playSfx('click');
@@ -163,6 +169,9 @@ export function App() {
     setCenter({ lat, lon });
     setLocationLabel(label);
     setSelectedSpotId(null);
+    setKeyword('');
+    setSelectedCategory('all');
+    setActiveQuest(null);
   };
 
   const handleSearchThisArea = async (lat: number, lon: number) => {
@@ -359,12 +368,29 @@ export function App() {
                 NO CRUMBS MATCHED!
               </p>
               <p className="mt-1 max-w-xs text-xs text-[#6B4226]">
-                {hasActiveFilters
-                  ? 'Try clearing a category, craving quest, or keyword filter.'
-                  : 'Try expanding your search radius or warping to another neighborhood.'}
+                {openNowOnly && spots.length > 0
+                  ? unknownHoursCount > 0
+                    ? `Open Now is hiding ${unknownHoursCount} nearby ${unknownHoursCount === 1 ? 'spot' : 'spots'} because many OpenStreetMap listings don't include opening hours.`
+                    : "None of the matching spots are marked open right now. Some OpenStreetMap spots don't list opening hours."
+                  : hasActiveFilters
+                    ? 'Try clearing a category, craving quest, or keyword filter.'
+                    : 'Try expanding your search radius or warping to another neighborhood.'}
               </p>
               <div className="mt-4 flex flex-wrap justify-center gap-2">
-                {hasActiveFilters && (
+                {openNowOnly && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playSfx('click');
+                      setOpenNowOnly(false);
+                    }}
+                    className="border-2 border-[#3D2314] bg-[#2D6A4F] px-3 py-1.5 text-xs font-bold text-[#FFFDF7] shadow-[2px_2px_0_0_#3D2314] hover:bg-[#245740]"
+                    style={{ fontFamily: "'Silkscreen', monospace" }}
+                  >
+                    SHOW ALL SPOTS
+                  </button>
+                )}
+                {(hasNonOpenNowFilters || (!openNowOnly && hasActiveFilters)) && (
                   <button
                     type="button"
                     onClick={handleResetFilters}

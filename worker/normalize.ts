@@ -15,11 +15,43 @@ export function distanceKm(lat1: number, lon1: number, lat2: number, lon2: numbe
   const toRad = (deg: number) => (deg * Math.PI) / 180;
   const dLat = toRad(lat2 - lat1);
   const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  const a = Math.min(
+    1,
+    Math.max(
+      0,
+      Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2,
+    ),
+  );
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return EARTH_RADIUS_KM * c;
+}
+
+export function sanitizeText(value: string | undefined): string {
+  if (!value) return '';
+  return value
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function sanitizeWebsiteUrl(value: string | undefined): string | undefined {
+  const cleaned = sanitizeText(value);
+  if (!cleaned) return undefined;
+
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(cleaned);
+  const candidate = hasScheme ? cleaned : `https://${cleaned}`;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return undefined;
+    }
+    return candidate;
+  } catch {
+    return undefined;
+  }
 }
 
 const CATEGORY_LABELS: Record<FoodCategory, string> = {
@@ -333,7 +365,7 @@ export function assignQuests(
 }
 
 function titleCase(str: string): string {
-  return str
+  return sanitizeText(str)
     .replace(/[_-]+/g, ' ')
     .trim()
     .split(/\s+/)
@@ -363,29 +395,26 @@ function buildCuisineLabel(tags: Record<string, string>, category: FoodCategory)
 }
 
 function buildAddress(tags: Record<string, string>): string {
-  if (tags['addr:full']?.trim()) {
-    return tags['addr:full'].trim();
+  const fullAddr = sanitizeText(tags['addr:full']);
+  if (fullAddr) {
+    return fullAddr;
   }
 
   const streetPart = [tags['addr:housenumber'], tags['addr:street']]
-    .map((v) => v?.trim())
+    .map((v) => sanitizeText(v))
     .filter(Boolean)
     .join(' ');
 
-  const areaPart = (
+  const areaPart = sanitizeText(
     tags['addr:suburb'] ??
-    tags['addr:neighbourhood'] ??
-    tags['addr:quarter'] ??
-    tags['addr:place'] ??
-    ''
-  ).trim();
+      tags['addr:neighbourhood'] ??
+      tags['addr:quarter'] ??
+      tags['addr:place'],
+  );
 
-  const cityPart = (
-    tags['addr:city'] ??
-    tags['addr:town'] ??
-    tags['addr:village'] ??
-    ''
-  ).trim();
+  const cityPart = sanitizeText(
+    tags['addr:city'] ?? tags['addr:town'] ?? tags['addr:village'],
+  );
 
   const segments: string[] = [];
   for (const seg of [streetPart, areaPart, cityPart]) {
@@ -477,21 +506,30 @@ export function normalizeElements(
     const tags = el.tags;
     if (!tags) continue;
 
-    const name = tags.name?.trim();
+    const name = sanitizeText(tags.name);
     if (!name) continue;
 
     const lat = el.lat ?? el.center?.lat;
     const lon = el.lon ?? el.center?.lon;
-    if (typeof lat !== 'number' || typeof lon !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lon)) {
+    if (
+      typeof lat !== 'number' ||
+      typeof lon !== 'number' ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      lat < -90 ||
+      lat > 90 ||
+      lon < -180 ||
+      lon > 180
+    ) {
       continue;
     }
 
     const rawDist = distanceKm(centerLat, centerLon, lat, lon);
     const category = detectCategory(tags);
-    const amenity = tags.amenity ?? tags.shop ?? 'restaurant';
-    const openingHours = tags.opening_hours?.trim() || undefined;
-    const phone = (tags.phone ?? tags['contact:phone'])?.trim() || undefined;
-    const website = (tags.website ?? tags['contact:website'])?.trim() || undefined;
+    const amenity = sanitizeText(tags.amenity ?? tags.shop) || 'restaurant';
+    const openingHours = sanitizeText(tags.opening_hours) || undefined;
+    const phone = sanitizeText(tags.phone ?? tags['contact:phone']) || undefined;
+    const website = sanitizeWebsiteUrl(tags.website ?? tags['contact:website']);
 
     const spot: FoodSpot = {
       id: `${el.type}-${el.id}`,

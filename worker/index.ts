@@ -5,6 +5,7 @@ import type {
   ReverseGeocodeResponse,
 } from '../shared/types';
 import { reverseGeocode, searchLocations } from './geocode';
+import { sanitizeText } from './normalize';
 import { fetchNearbyPlaces } from './overpass';
 
 interface Env {
@@ -16,13 +17,16 @@ interface Env {
 const ALLOWED_RADII = [800, 2000, 5000] as const;
 const DEFAULT_RADIUS = 2000;
 
-function parseLatLon(
+export function parseLatLon(
   latParam: string | undefined,
   lonParam: string | undefined,
 ): { lat: number; lon: number } | null {
   if (latParam === undefined || lonParam === undefined) return null;
-  const lat = Number(latParam);
-  const lon = Number(lonParam);
+  const trimmedLat = latParam.trim();
+  const trimmedLon = lonParam.trim();
+  if (trimmedLat === '' || trimmedLon === '') return null;
+  const lat = Number(trimmedLat);
+  const lon = Number(trimmedLon);
   if (
     !Number.isFinite(lat) ||
     !Number.isFinite(lon) ||
@@ -57,7 +61,7 @@ function snapRadius(radiusParam: string | undefined): number {
   return closest;
 }
 
-const app = new Hono<{ Bindings: Env }>();
+export const app = new Hono<{ Bindings: Env }>();
 
 app.get('/api/health', (c) => {
   return c.json({ ok: true, service: 'bitebit' });
@@ -105,7 +109,7 @@ app.get('/api/places', async (c) => {
 });
 
 app.get('/api/geocode', async (c) => {
-  const q = (c.req.query('q') ?? '').trim();
+  const q = sanitizeText(c.req.query('q'));
   if (q.length < 2) {
     return c.json({ error: 'Query parameter "q" must be at least 2 characters.' }, 400);
   }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import type {
   FoodCategory,
   GeocodeResponse,
@@ -22,6 +22,7 @@ export interface PresetCity {
 
 export const PRESET_CITIES: PresetCity[] = [
   { label: 'Soho, London', shortName: 'Soho London', lat: 51.5136, lon: -0.1365 },
+  { label: 'Belfast, Northern Ireland', shortName: 'Belfast', lat: 54.5973, lon: -5.9301 },
   { label: 'Shibuya, Tokyo', shortName: 'Shibuya Tokyo', lat: 35.6595, lon: 139.7004 },
   { label: 'East Village, NYC', shortName: 'East Village NYC', lat: 40.7265, lon: -73.9815 },
   { label: 'Mission, San Francisco', shortName: 'Mission SF', lat: 37.7599, lon: -122.4148 },
@@ -107,15 +108,29 @@ export function FilterBar({
   const [cityQuery, setCityQuery] = useState<string>(locationLabel);
   const [geoResults, setGeoResults] = useState<GeocodeResult[]>([]);
   const [geoLoading, setGeoLoading] = useState<boolean>(false);
+  const [hasSearched, setHasSearched] = useState<boolean>(false);
+  const [submitting, setSubmitting] = useState<boolean>(false);
   const [dropdownOpen, setDropdownOpen] = useState<boolean>(false);
+  const [activeIndex, setActiveIndex] = useState<number>(-1);
   const [locatingMe, setLocatingMe] = useState<boolean>(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
   const skipNextFetchRef = useRef<boolean>(true);
+  const resultsForQueryRef = useRef<string>('');
+  const submitAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     skipNextFetchRef.current = true;
     setCityQuery(locationLabel);
+    setDropdownOpen(false);
+    setHasSearched(false);
+    setActiveIndex(-1);
   }, [locationLabel]);
+
+  useEffect(() => {
+    return () => {
+      submitAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -124,6 +139,7 @@ export function FilterBar({
         !dropdownRef.current.contains(event.target as Node)
       ) {
         setDropdownOpen(false);
+        setActiveIndex(-1);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -139,13 +155,18 @@ export function FilterBar({
     const trimmed = cityQuery.trim();
     if (trimmed.length < 2) {
       setGeoResults([]);
+      resultsForQueryRef.current = '';
+      setHasSearched(false);
+      setActiveIndex(-1);
       setGeoLoading(false);
       return;
     }
 
+    setHasSearched(false);
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       setGeoLoading(true);
+      setDropdownOpen(true);
       fetch(`/api/geocode?q=${encodeURIComponent(trimmed)}`, {
         signal: controller.signal,
       })
@@ -155,13 +176,20 @@ export function FilterBar({
         })
         .then((data) => {
           if (controller.signal.aborted) return;
-          setGeoResults(data.results ?? []);
+          const results = data.results ?? [];
+          resultsForQueryRef.current = trimmed.toLowerCase();
+          setGeoResults(results);
+          setActiveIndex(results.length > 0 ? 0 : -1);
+          setHasSearched(true);
           setDropdownOpen(true);
           setGeoLoading(false);
         })
         .catch(() => {
           if (controller.signal.aborted) return;
+          resultsForQueryRef.current = trimmed.toLowerCase();
           setGeoResults([]);
+          setActiveIndex(-1);
+          setHasSearched(true);
           setGeoLoading(false);
         });
     }, 320);
@@ -174,13 +202,109 @@ export function FilterBar({
 
   const handlePickGeocode = (item: GeocodeResult) => {
     playSfx('click');
+    submitAbortRef.current?.abort();
     skipNextFetchRef.current = true;
     const displayLabel = item.shortName || item.label;
     setCityQuery(displayLabel);
     setDropdownOpen(false);
     setGeoResults([]);
+    resultsForQueryRef.current = '';
+    setHasSearched(false);
+    setActiveIndex(-1);
+    setGeoLoading(false);
+    setSubmitting(false);
     onSelectLocation(item.lat, item.lon, displayLabel);
   };
+
+  const handleCitySubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const trimmed = cityQuery.trim();
+    if (trimmed.length < 2) {
+      onToast('Enter at least 2 characters to search a city.');
+      return;
+    }
+
+    // If we already have fresh autocomplete results for this exact query, pick immediately
+    if (
+      geoResults.length > 0 &&
+      resultsForQueryRef.current === trimmed.toLowerCase()
+    ) {
+      const idx =
+        activeIndex >= 0 && activeIndex < geoResults.length ? activeIndex : 0;
+      handlePickGeocode(geoResults[idx]);
+      return;
+    }
+
+    // Otherwise fetch immediately without waiting for debounce
+    submitAbortRef.current?.abort();
+    const controller = new AbortController();
+    submitAbortRef.current = controller;
+
+    playSfx('click');
+    setSubmitting(true);
+    setGeoLoading(true);
+    setDropdownOpen(true);
+
+    try {
+      const res = await fetch(`/api/geocode?q=${encodeURIComponent(trimmed)}`, {
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error('Geocode failed');
+      const data = (await res.json()) as GeocodeResponse;
+      if (controller.signal.aborted) return;
+
+      const results = data.results ?? [];
+      resultsForQueryRef.current = trimmed.toLowerCase();
+      setGeoResults(results);
+      setHasSearched(true);
+
+      if (results.length > 0) {
+        handlePickGeocode(results[0]);
+        return;
+      }
+
+      setActiveIndex(-1);
+      setDropdownOpen(true);
+      onToast(`No matching city found for "${trimmed}" — try another spelling!`);
+    } catch {
+      if (controller.signal.aborted) return;
+      onToast('Could not search cities right now — please try again.');
+    } finally {
+      if (!controller.signal.aborted) {
+        setSubmitting(false);
+        setGeoLoading(false);
+      }
+    }
+  };
+
+  const handleCityKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'ArrowDown') {
+      if (geoResults.length > 0) {
+        e.preventDefault();
+        setDropdownOpen(true);
+        setActiveIndex((prev) => (prev + 1) % geoResults.length);
+      }
+    } else if (e.key === 'ArrowUp') {
+      if (dropdownOpen && geoResults.length > 0) {
+        e.preventDefault();
+        setActiveIndex((prev) =>
+          prev <= 0 ? geoResults.length - 1 : prev - 1,
+        );
+      }
+    } else if (e.key === 'Escape') {
+      if (dropdownOpen) {
+        e.preventDefault();
+        setDropdownOpen(false);
+        setActiveIndex(-1);
+      }
+    }
+  };
+
+  const showDropdown =
+    dropdownOpen &&
+    (geoLoading ||
+      geoResults.length > 0 ||
+      (hasSearched && cityQuery.trim().length >= 2));
 
   const handleNearMe = () => {
     playSfx('click');
@@ -244,38 +368,71 @@ export function FilterBar({
               Search city or neighborhood
             </label>
             <div className="flex items-stretch">
-              <div className="relative flex-1">
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
-                >
-                  <FoodSprite name="compass" size={18} />
-                </span>
-                <input
-                  id="bitebit-city-search"
-                  type="text"
-                  value={cityQuery}
-                  onChange={(e) => {
-                    setCityQuery(e.target.value);
-                    setDropdownOpen(true);
-                  }}
-                  onFocus={() => {
-                    if (geoResults.length > 0) setDropdownOpen(true);
-                  }}
-                  placeholder="Search city or neighborhood..."
-                  autoComplete="off"
-                  className="h-10 w-full border-2 border-[#3D2314] bg-[#FFFDF7] pl-9 pr-8 text-sm font-medium text-[#3D2314] placeholder-[#8C6849] focus:bg-[#FFF9ED] focus:outline-none"
-                />
-                {geoLoading && (
+              <form
+                onSubmit={handleCitySubmit}
+                className="flex flex-1 items-stretch"
+              >
+                <div className="relative flex-1">
                   <span
-                    aria-label="Searching locations"
-                    className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-bold text-[#C44900]"
-                    style={{ fontFamily: "'Silkscreen', monospace" }}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
                   >
-                    ...
+                    <FoodSprite name="compass" size={18} />
                   </span>
-                )}
-              </div>
+                  <input
+                    id="bitebit-city-search"
+                    type="text"
+                    role="combobox"
+                    aria-expanded={showDropdown}
+                    aria-controls="bitebit-city-listbox"
+                    aria-autocomplete="list"
+                    aria-activedescendant={
+                      showDropdown && activeIndex >= 0
+                        ? `bitebit-city-option-${activeIndex}`
+                        : undefined
+                    }
+                    value={cityQuery}
+                    onChange={(e) => {
+                      setCityQuery(e.target.value);
+                      setActiveIndex(-1);
+                      setDropdownOpen(true);
+                    }}
+                    onKeyDown={handleCityKeyDown}
+                    onFocus={() => {
+                      if (
+                        geoResults.length > 0 ||
+                        geoLoading ||
+                        (hasSearched && cityQuery.trim().length >= 2)
+                      ) {
+                        setDropdownOpen(true);
+                      }
+                    }}
+                    placeholder="Search city or neighborhood..."
+                    autoComplete="off"
+                    className="h-10 w-full border-2 border-[#3D2314] bg-[#FFFDF7] pl-9 pr-8 text-sm font-medium text-[#3D2314] placeholder-[#8C6849] focus:bg-[#FFF9ED] focus:outline-none"
+                  />
+                  {geoLoading && (
+                    <span
+                      aria-label="Searching locations"
+                      className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-bold text-[#C44900]"
+                      style={{ fontFamily: "'Silkscreen', monospace" }}
+                    >
+                      ...
+                    </span>
+                  )}
+                </div>
+
+                {/* GO Submit Button */}
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  aria-label="Warp to city"
+                  className="ml-1.5 inline-flex h-10 shrink-0 items-center justify-center border-2 border-[#3D2314] bg-[#F48C06] px-3 text-xs font-bold text-[#FFFDF7] shadow-[2px_2px_0_0_#3D2314] transition-transform hover:bg-[#C44900] active:translate-y-0.5 disabled:opacity-60"
+                  style={{ fontFamily: "'Silkscreen', monospace" }}
+                >
+                  {submitting ? '...' : 'GO'}
+                </button>
+              </form>
 
               {/* Near Me Button */}
               <button
@@ -291,28 +448,56 @@ export function FilterBar({
             </div>
 
             {/* Autocomplete Dropdown */}
-            {dropdownOpen && geoResults.length > 0 && (
+            {showDropdown && (
               <ul
+                id="bitebit-city-listbox"
                 role="listbox"
                 aria-label="Location suggestions"
                 className="absolute left-0 right-0 top-11 z-[1100] max-h-60 overflow-y-auto border-2 border-[#3D2314] bg-[#FFFDF7] shadow-[4px_4px_0_0_#3D2314]"
               >
-                {geoResults.map((item) => (
-                  <li key={`${item.lat}-${item.lon}-${item.label}`}>
-                    <button
-                      type="button"
-                      onClick={() => handlePickGeocode(item)}
-                      className="flex w-full items-center justify-between gap-2 border-b border-[#E8D5B5] px-3 py-2 text-left text-xs hover:bg-[#FDEBC8]"
-                    >
-                      <span className="truncate font-semibold text-[#3D2314]">
-                        {item.shortName || item.label}
-                      </span>
-                      <span className="shrink-0 text-[11px] text-[#7D5A3B]">
-                        {item.country ?? ''}
-                      </span>
-                    </button>
+                {geoLoading ? (
+                  <li
+                    role="status"
+                    className="px-3 py-2.5 text-xs font-bold text-[#C44900]"
+                    style={{ fontFamily: "'Silkscreen', monospace" }}
+                  >
+                    SCOUTING CITIES...
                   </li>
-                ))}
+                ) : geoResults.length > 0 ? (
+                  geoResults.map((item, idx) => {
+                    const isActive = idx === activeIndex;
+                    return (
+                      <li
+                        key={`${item.lat}-${item.lon}-${item.label}`}
+                        id={`bitebit-city-option-${idx}`}
+                        role="option"
+                        aria-selected={isActive}
+                      >
+                        <button
+                          type="button"
+                          onMouseEnter={() => setActiveIndex(idx)}
+                          onClick={() => handlePickGeocode(item)}
+                          className={`flex w-full items-center justify-between gap-2 border-b border-[#E8D5B5] px-3 py-2 text-left text-xs transition-colors ${
+                            isActive
+                              ? 'border-l-4 border-l-[#C44900] bg-[#FDEBC8]'
+                              : 'hover:bg-[#FDEBC8]'
+                          }`}
+                        >
+                          <span className="truncate font-semibold text-[#3D2314]">
+                            {item.shortName || item.label}
+                          </span>
+                          <span className="shrink-0 text-[11px] text-[#7D5A3B]">
+                            {item.country ?? ''}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })
+                ) : (
+                  <li className="px-3 py-2.5 text-xs font-medium text-[#7D5A3B]">
+                    No matching cities found — try another spelling
+                  </li>
+                )}
               </ul>
             )}
           </div>
